@@ -417,11 +417,8 @@ async function init() {
 
   // 6. 主题切换已移入设置弹窗（通用→明暗模式），此处无需绑定
 
-  // 7. 绑定模态框关闭（右上角 ×、点击遮罩、Esc 键）
+  // 7. 绑定模态框关闭（右上角 ×、Esc 键；点击遮罩不关闭，必须点按钮）
   document.getElementById('modal-close').addEventListener('click', UI.closeModal);
-  document.getElementById('modal-overlay').addEventListener('click', (e) => {
-    if (e.target.id === 'modal-overlay') UI.closeModal();
-  });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       UI.closeModal();

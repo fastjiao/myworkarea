@@ -963,21 +963,37 @@ window.Home = {
         UI.setToast('请先勾选要删除的快捷方式', 'error');
         return;
       }
-      if (!confirm('确定删除选中的 ' + selected.size + ' 个快捷方式吗？')) return;
-      UI.setBtnLoading(deleteBtn, true, '删除中…');
-      try {
-        const ids = new Set(selected);
-        Store.apps = Store.apps.filter((a) => !ids.has(a.id));
-        const saved = await Store.saveApps();
-        if (saved && saved.success === false) {
-          return UI.setToast('删除失败：' + saved.message, 'error');
+      const wrap = UI.el('div', 'sign-confirm-modal');
+      wrap.appendChild(UI.el('div', 'sign-confirm-text', '确定删除选中的 ' + selected.size + ' 个快捷方式吗？'));
+      wrap.appendChild(UI.el('div', 'sign-confirm-sub', '删除后无法恢复'));
+      const actions = UI.el('div', 'form-actions');
+      const cancelBtn = UI.el('button', 'btn btn-ghost', '取消');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', () => UI.closeModal());
+      const confirmBtn = UI.el('button', 'btn btn-primary sign-confirm-del', '删除');
+      confirmBtn.type = 'button';
+      confirmBtn.addEventListener('click', async () => {
+        UI.setBtnLoading(confirmBtn, true, '删除中…');
+        try {
+          const ids = new Set(selected);
+          Store.apps = Store.apps.filter((a) => !ids.has(a.id));
+          const saved = await Store.saveApps();
+          if (saved && saved.success === false) {
+            UI.setToast('删除失败：' + saved.message, 'error');
+            UI.setBtnLoading(confirmBtn, false);
+            return;
+          }
+          UI.closeModal();
+          Store.notify();
+          UI.setToast('已删除 ' + ids.size + ' 个快捷方式', 'success');
+        } finally {
+          UI.setBtnLoading(confirmBtn, false);
         }
-        UI.closeModal();
-        Store.notify();
-        UI.setToast('已删除 ' + ids.size + ' 个快捷方式', 'success');
-      } finally {
-        UI.setBtnLoading(deleteBtn, false);
-      }
+      });
+      actions.appendChild(cancelBtn);
+      actions.appendChild(confirmBtn);
+      wrap.appendChild(actions);
+      UI.openModal('删除确认', wrap);
     });
 
     // 添加文件快捷方式：调用系统文件对话框选择任意文件，按扩展名判定类型

@@ -40,10 +40,17 @@ window.Sign = {
 
     const title = UI.el('div', 'section-title');
     title.appendChild(UI.el('span', '', '一键签到'));
+    if (this._tasks.length > 0) {
+      const batchBtn = UI.el('button', 'btn btn-primary btn-sm sign-batch-btn');
+      batchBtn.appendChild(UI.icon('play', 14));
+      batchBtn.appendChild(UI.el('span', '', '一键全签到'));
+      batchBtn.addEventListener('click', () => this._signAll());
+      title.appendChild(batchBtn);
+    }
     const addBtn = UI.el('button', 'btn btn-primary btn-sm');
     addBtn.appendChild(UI.icon('plus', 14));
     addBtn.appendChild(UI.el('span', '', '添加任务'));
-    addBtn.addEventListener('click', () => this._openAddModal());
+    addBtn.addEventListener('click', () => this._openPresetPopover(addBtn));
     title.appendChild(addBtn);
     section.appendChild(title);
 
@@ -51,23 +58,13 @@ window.Sign = {
       '选要签到的程序，登录一次后每天自动签到'
     ));
 
-    if (this._tasks.length > 0) {
-      const bar = UI.el('div', 'sign-action-bar');
-      const batchBtn = UI.el('button', 'btn btn-primary sign-batch-btn');
-      batchBtn.appendChild(UI.icon('play', 14));
-      batchBtn.appendChild(UI.el('span', '', '一键全签到'));
-      batchBtn.addEventListener('click', () => this._signAll());
-      bar.appendChild(batchBtn);
-      section.appendChild(bar);
-    }
-
-    const grid = UI.el('div', 'skill-grid');
+    const list = UI.el('div', 'sign-list');
     if (this._tasks.length === 0) {
-      grid.appendChild(UI.el('div', 'empty-tip', '暂无签到任务，点击「添加任务」开始'));
+      list.appendChild(UI.el('div', 'empty-tip', '暂无签到任务，点击「添加任务」开始'));
     } else {
-      this._tasks.forEach((task) => grid.appendChild(this._buildTaskCard(task)));
+      this._tasks.forEach((task) => list.appendChild(this._buildTaskCard(task)));
     }
-    section.appendChild(grid);
+    section.appendChild(list);
 
     page.appendChild(section);
   },
@@ -75,43 +72,32 @@ window.Sign = {
   _buildTaskCard(task) {
     const card = UI.el('div', 'skill-card sign-card');
 
-    const head = UI.el('div', 'skill-card-head');
-    head.appendChild(UI.el('div', 'skill-name', task.name));
+    const head = UI.el('div', 'sign-card-head');
+    head.appendChild(UI.el('div', 'sign-name', task.name));
 
-    const typeBadge = task.taskType === 'wps' ? 'WPS' : (task.taskType === 'uia' ? 'UIA' : (task.taskType === 'workbuddy' ? 'API' : (task.taskType === 'panghebox' ? 'API' : (task.taskType === 'hwgrow' ? 'API' : '网页'))));
-    const typeClass = task.taskType === 'wps' ? 'sign-type-wps' : (task.taskType === 'uia' ? 'sign-type-uia' : (task.taskType === 'workbuddy' ? 'sign-type-wps' : (task.taskType === 'panghebox' ? 'sign-type-wps' : (task.taskType === 'hwgrow' ? 'sign-type-wps' : 'sign-type-web'))));
-    const typeLabel = UI.el('span', 'sign-type-badge ' + typeClass, typeBadge);
-    head.appendChild(typeLabel);
-
-    if (this._running[task.id]) {
-      head.appendChild(UI.el('span', 'skill-level sign-status-running', '签到中'));
-    } else if (task.lastSignDate === DateUtil.today()) {
-      head.appendChild(UI.el('span', 'skill-level sign-status-done', '今日已签'));
-    } else {
-      head.appendChild(UI.el('span', 'skill-level', '待签到'));
-    }
-    card.appendChild(head);
-
-    // 请求方法 + 接口地址（WPS/UIA 专用任务不显示 URL）
-    if (task.taskType === 'uia') {
-      card.appendChild(UI.el('div', 'sign-meta', '桌面应用签到（UIA 自动触发，不碰鼠标）'));
-    } else if (task.taskType === 'workbuddy') {
-      card.appendChild(UI.el('div', 'sign-meta', 'API 签到（从进程内存提取 token，自动领取积分）'));
-    } else if (task.taskType === 'hwgrow') {
-      card.appendChild(UI.el('div', 'sign-meta', '华为云开发者社区每日签到（自动获取账号名）'));
-    } else if (task.taskType !== 'wps') {
-      const urlLine = UI.el('div', 'sign-url-line');
-      const method = (task.method || 'GET').toUpperCase();
-      urlLine.appendChild(UI.el('span', 'sign-method-badge sign-method-' + method.toLowerCase(), method));
-      urlLine.appendChild(UI.el('span', 'sign-url-text', task.url || ''));
-      card.appendChild(urlLine);
-    } else {
-      card.appendChild(UI.el('div', 'sign-meta', 'WPS 每日签到（自动加密）'));
-    }
+    const right = UI.el('div', 'sign-card-right');
 
     if (task.lastSignDate) {
-      card.appendChild(UI.el('div', 'sign-meta', '上次签到：' + task.lastSignDate));
+      right.appendChild(UI.el('span', 'sign-last-time', task.lastSignDate));
+    } else {
+      right.appendChild(UI.el('span', 'sign-last-time sign-last-time-empty', '未签到'));
     }
+
+    const signedToday = task.lastSignDate === DateUtil.today();
+    const signBtn = UI.el('button', 'btn btn-primary btn-sm sign-card-sign');
+    if (signedToday) signBtn.classList.add('sign-btn-done');
+    signBtn.textContent = signedToday ? '已签到' : '签到';
+    signBtn.disabled = !!this._running[task.id] || signedToday;
+    signBtn.addEventListener('click', () => this._doSign(task));
+    right.appendChild(signBtn);
+
+    const moreBtn = UI.el('button', 'sign-more-icon');
+    moreBtn.appendChild(UI.icon('more', 16));
+    moreBtn.addEventListener('click', () => this._openEditModal(task));
+    right.appendChild(moreBtn);
+
+    head.appendChild(right);
+    card.appendChild(head);
 
     if (this._results[task.id]) {
       const msg = this._results[task.id];
@@ -120,33 +106,6 @@ window.Sign = {
       card.appendChild(el);
     }
 
-    const actions = UI.el('div', 'skill-actions');
-
-    const signBtn = UI.el('button', 'btn btn-primary btn-sm');
-    const wbSignedToday = task.taskType === 'workbuddy' && task.lastSignDate === DateUtil.today();
-    signBtn.textContent = wbSignedToday ? '已签·重验' : '签到';
-    signBtn.disabled = !!this._running[task.id];
-    signBtn.addEventListener('click', () => this._doSign(task));
-    actions.appendChild(signBtn);
-
-    if (task.taskType === 'workbuddy') {
-      const calBtn = UI.el('button', 'btn btn-ghost btn-sm');
-      calBtn.textContent = '校准';
-      calBtn.addEventListener('click', () => this._calibrateWorkbuddy(task));
-      actions.appendChild(calBtn);
-    }
-
-    const editBtn = UI.el('button', 'btn btn-ghost btn-sm');
-    editBtn.textContent = '编辑';
-    editBtn.addEventListener('click', () => this._openEditModal(task));
-    actions.appendChild(editBtn);
-
-    const delBtn = UI.el('button', 'btn btn-ghost btn-sm sign-del');
-    delBtn.textContent = '删除';
-    delBtn.addEventListener('click', () => this._removeTask(task));
-    actions.appendChild(delBtn);
-
-    card.appendChild(actions);
     return card;
   },
 
@@ -356,16 +315,75 @@ window.Sign = {
   },
 
   async _removeTask(task) {
-    if (!confirm(`确定删除签到任务「${task.name}」吗？`)) return;
-    this._tasks = this._tasks.filter(t => t.id !== task.id);
-    await this._persist();
-    this.render();
+    const wrap = UI.el('div', 'sign-confirm-modal');
+    wrap.appendChild(UI.el('div', 'sign-confirm-text', `确定删除签到任务「${task.name}」吗？`));
+    wrap.appendChild(UI.el('div', 'sign-confirm-sub', '删除后无法恢复'));
+
+    const actions = UI.el('div', 'form-actions');
+    const cancelBtn = UI.el('button', 'btn btn-ghost', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', () => UI.closeModal());
+    const confirmBtn = UI.el('button', 'btn btn-primary sign-confirm-del', '删除');
+    confirmBtn.type = 'button';
+    confirmBtn.addEventListener('click', async () => {
+      this._tasks = this._tasks.filter(t => t.id !== task.id);
+      await this._persist();
+      UI.closeModal();
+      this.render();
+      UI.setToast(`已删除「${task.name}」`, 'success');
+    });
+    actions.appendChild(cancelBtn);
+    actions.appendChild(confirmBtn);
+    wrap.appendChild(actions);
+
+    UI.openModal('删除确认', wrap);
   },
 
-  _openAddModal() { this._openFormModal(null); },
   _openEditModal(task) { this._openFormModal(task); },
 
-  _openFormModal(task) {
+  _openPresetPopover(anchorBtn) {
+    this._closePresetPopover();
+    const rect = anchorBtn.getBoundingClientRect();
+
+    const presets = [
+      { value: 'wps', label: 'WPS 每日签到', desc: '自动加密签到' },
+      { value: 'hyperdown', label: 'Hyperdown 签到', desc: '桌面应用 UIA 自动触发' },
+      { value: 'workbuddy', label: 'WorkBuddy 领积分', desc: '从进程内存提取 token' },
+      { value: 'panghebox', label: '胖盒云电脑', desc: 'HTTP 接口静默签到' },
+      { value: 'hwgrow', label: '华为云开发者社区', desc: '每日签到领成长值' },
+      { value: 'custom', label: '高级：自定义接口', desc: '手动配置 HTTP 接口' },
+    ];
+
+    const overlay = UI.el('div', 'sign-preset-overlay');
+    overlay.addEventListener('click', () => this._closePresetPopover());
+
+    const popover = UI.el('div', 'sign-preset-popover');
+    popover.style.top = (rect.bottom + 6) + 'px';
+    popover.style.right = (window.innerWidth - rect.right) + 'px';
+
+    presets.forEach(p => {
+      const item = UI.el('div', 'sign-preset-item');
+      item.appendChild(UI.el('div', 'sign-preset-label', p.label));
+      item.appendChild(UI.el('div', 'sign-preset-desc', p.desc));
+      item.addEventListener('click', () => {
+        this._closePresetPopover();
+        this._openFormModal(null, p.value);
+      });
+      popover.appendChild(item);
+    });
+
+    document.body.appendChild(overlay);
+    document.body.appendChild(popover);
+  },
+
+  _closePresetPopover() {
+    const popover = document.querySelector('.sign-preset-popover');
+    const overlay = document.querySelector('.sign-preset-overlay');
+    if (popover) popover.remove();
+    if (overlay) overlay.remove();
+  },
+
+  _openFormModal(task, preset) {
     const editing = !!task;
     const form = UI.el('form', '');
 
@@ -388,6 +406,8 @@ window.Sign = {
     optHyperdown.value = 'hyperdown';
     const optWorkbuddy = UI.el('option', '', 'WorkBuddy 领积分');
     optWorkbuddy.value = 'workbuddy';
+    const optPanghebox = UI.el('option', '', '胖盒云电脑');
+    optPanghebox.value = 'panghebox';
     const optHwgrow = UI.el('option', '', '华为云开发者社区签到');
     optHwgrow.value = 'hwgrow';
     const optCustom = UI.el('option', '', '高级：自定义接口');
@@ -395,15 +415,18 @@ window.Sign = {
     templateSelect.appendChild(optWps);
     templateSelect.appendChild(optHyperdown);
     templateSelect.appendChild(optWorkbuddy);
+    templateSelect.appendChild(optPanghebox);
     templateSelect.appendChild(optHwgrow);
     templateSelect.appendChild(optCustom);
-    // 回填：编辑已有任务时根据 taskType / procName 选对应预设
-    let initTpl = 'wps';
+    // 回填：编辑已有任务时根据 taskType / procName 选对应预设；新增时用 popover 传入的 preset
+    let initTpl = preset || 'wps';
     if (task?.taskType === 'uia') {
       const pn = (task.procName || '').toLowerCase();
       initTpl = pn === 'hyperdown' ? 'hyperdown' : (pn.indexOf('workbuddy') >= 0 ? 'workbuddy' : 'hyperdown');
     } else if (task?.taskType === 'workbuddy') {
       initTpl = 'workbuddy';
+    } else if (task?.taskType === 'panghebox') {
+      initTpl = 'panghebox';
     } else if (task?.taskType === 'hwgrow') {
       initTpl = 'hwgrow';
     } else if (task?.taskType === 'web') {
@@ -650,6 +673,7 @@ window.Sign = {
       const wps = tpl === 'wps';
       const hyperdown = tpl === 'hyperdown';
       const workbuddy = tpl === 'workbuddy';
+      const panghebox = tpl === 'panghebox';
       const hwgrow = tpl === 'hwgrow';
       const custom = tpl === 'custom';
       const needPath = hyperdown;          // 仅 Hyperdown 需要选程序位置
@@ -662,6 +686,7 @@ window.Sign = {
       if (hyperdown && !nameInput.value.trim()) nameInput.value = 'Hyperdown 签到';
       if (hyperdown && !procNameInput.value.trim()) procNameInput.value = 'Hyperdown';
       if (workbuddy && !nameInput.value.trim()) nameInput.value = 'WorkBuddy 领积分';
+      if (panghebox && !nameInput.value.trim()) nameInput.value = '胖盒云电脑';
       if (hwgrow && !nameInput.value.trim()) nameInput.value = '华为云开发者社区';
     };
     templateSelect.addEventListener('change', applyTemplate);
@@ -726,6 +751,24 @@ window.Sign = {
     const saveBtn = UI.el('button', 'btn btn-primary', editing ? '保存' : '添加');
     saveBtn.type = 'submit';
     actions.appendChild(cancelBtn);
+    if (editing) {
+      if (task.taskType === 'workbuddy') {
+        const calBtn = UI.el('button', 'btn btn-ghost', '校准');
+        calBtn.type = 'button';
+        calBtn.addEventListener('click', () => {
+          UI.closeModal();
+          this._calibrateWorkbuddy(task);
+        });
+        actions.appendChild(calBtn);
+      }
+      const delBtn = UI.el('button', 'btn btn-ghost sign-del', '删除');
+      delBtn.type = 'button';
+      delBtn.addEventListener('click', () => {
+        UI.closeModal();
+        this._removeTask(task);
+      });
+      actions.appendChild(delBtn);
+    }
     actions.appendChild(saveBtn);
     form.appendChild(actions);
 
