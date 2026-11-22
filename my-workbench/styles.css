@@ -1044,6 +1044,76 @@ body {
   opacity: 0.6;
 }
 
+/* 今日签到失败：左边界变红 + 失败标签（成功后自动恢复） */
+.sign-card-failed {
+  border-left-color: var(--danger);
+}
+
+.sign-fail-tag {
+  font-size: 12px;
+  color: var(--danger);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* 签到记录弹窗 */
+.sign-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sign-log-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--card-bg);
+}
+
+.sign-log-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sign-log-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sign-log-time {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.sign-log-badge {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  margin-top: 6px;
+}
+
+.sign-log-badge.ok {
+  color: var(--success);
+  background: var(--hover-bg);
+}
+
+.sign-log-badge.fail {
+  color: var(--danger);
+  background: var(--hover-bg);
+}
+
+.sign-log-msg {
+  font-size: 12px;
+  color: var(--text-sub);
+  margin-top: 4px;
+  word-break: break-all;
+}
+
 .sign-more-icon {
   background: transparent;
   border: none;
@@ -1152,26 +1222,6 @@ body {
   font-size: 12px;
   color: var(--text-muted);
   margin-bottom: 8px;
-}
-
-.sign-result {
-  font-size: 13px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  margin-bottom: 10px;
-  line-height: 1.5;
-}
-
-.sign-result.ok {
-  background: rgba(82, 196, 26, 0.1);
-  color: #52c41a;
-  border: 1px solid rgba(82, 196, 26, 0.3);
-}
-
-.sign-result.fail {
-  background: rgba(239, 68, 68, 0.1);
-  color: var(--danger);
-  border: 1px solid rgba(239, 68, 68, 0.3);
 }
 
 .sign-del {

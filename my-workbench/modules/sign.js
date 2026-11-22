@@ -6,7 +6,9 @@
 window.Sign = {
   _tasks: [],
   _running: {},
-  _results: {},
+  // 自动签到（定时 / 启动补签 / 网络恢复）去重：避免多个触发源并发重复执行
+  _autoRunning: false,
+  _lastAutoAt: 0,
 
   async init() {
     try {
@@ -21,9 +23,13 @@ window.Sign = {
       window.workbench.onSignAutoTrigger(() => {
         console.log('[签到] 收到定时触发，开始执行全部未签任务');
         UI.setToast('定时签到启动', 'info');
-        this._signAll();
+        this._autoSign('定时签到');
       });
     }
+    // 启动补签：应用不是后台常驻，错过的签到靠打开应用时自动补上
+    setTimeout(() => this._autoSign('启动补签', 60 * 1000, true), 3000);
+    // 网络恢复补签（与启动补签做 1 分钟去重，避免网络刚连上时反复触发）
+    window.addEventListener('online', () => this._autoSign('网络恢复补签', 60 * 1000, true));
     Store.onChange(() => this.render());
     this.render();
   },
@@ -44,7 +50,7 @@ window.Sign = {
       const batchBtn = UI.el('button', 'btn btn-primary btn-sm sign-batch-btn');
       batchBtn.appendChild(UI.icon('play', 14));
       batchBtn.appendChild(UI.el('span', '', '一键全签到'));
-      batchBtn.addEventListener('click', () => this._signAll());
+      batchBtn.addEventListener('click', () => this._autoSign('手动全签到'));
       title.appendChild(batchBtn);
     }
     const addBtn = UI.el('button', 'btn btn-primary btn-sm');
@@ -52,6 +58,11 @@ window.Sign = {
     addBtn.appendChild(UI.el('span', '', '添加任务'));
     addBtn.addEventListener('click', () => this._openPresetPopover(addBtn));
     title.appendChild(addBtn);
+    const logBtn = UI.el('button', 'btn btn-ghost btn-sm');
+    logBtn.appendChild(UI.icon('clock', 14));
+    logBtn.appendChild(UI.el('span', '', '记录'));
+    logBtn.addEventListener('click', () => this._openLogModal());
+    title.appendChild(logBtn);
     section.appendChild(title);
 
     section.appendChild(UI.el('div', 'sf-desc',
@@ -71,6 +82,10 @@ window.Sign = {
 
   _buildTaskCard(task) {
     const card = UI.el('div', 'skill-card sign-card');
+    const signedToday = task.lastSignDate === DateUtil.today();
+    // 今日签到失败且尚未成功补签：卡片红边 + 失败标签，成功后自动消除
+    const failedToday = !signedToday && task.lastErrorDate === DateUtil.today();
+    if (failedToday) card.classList.add('sign-card-failed');
 
     const head = UI.el('div', 'sign-card-head');
     head.appendChild(UI.el('div', 'sign-name', task.name));
@@ -82,11 +97,15 @@ window.Sign = {
     } else {
       right.appendChild(UI.el('span', 'sign-last-time sign-last-time-empty', '未签到'));
     }
+    if (failedToday) {
+      const failTag = UI.el('span', 'sign-fail-tag', '签到失败');
+      failTag.title = task.lastError || '';
+      right.appendChild(failTag);
+    }
 
-    const signedToday = task.lastSignDate === DateUtil.today();
     const signBtn = UI.el('button', 'btn btn-primary btn-sm sign-card-sign');
     if (signedToday) signBtn.classList.add('sign-btn-done');
-    signBtn.textContent = signedToday ? '已签到' : '签到';
+    signBtn.textContent = signedToday ? '已签到' : (failedToday ? '重试' : '签到');
     signBtn.disabled = !!this._running[task.id] || signedToday;
     signBtn.addEventListener('click', () => this._doSign(task));
     right.appendChild(signBtn);
@@ -98,13 +117,6 @@ window.Sign = {
 
     head.appendChild(right);
     card.appendChild(head);
-
-    if (this._results[task.id]) {
-      const msg = this._results[task.id];
-      const el = UI.el('div', 'sign-result ' + (msg.success ? 'ok' : 'fail'));
-      el.textContent = (msg.success ? '✓ ' : '✗ ') + msg.message;
-      card.appendChild(el);
-    }
 
     return card;
   },
@@ -208,29 +220,33 @@ window.Sign = {
         });
         verdict = this._judge(task, res);
       }
-
-      if (verdict.success) {
-        task.lastSignDate = DateUtil.today();
-        await this._persist();
-        UI.setToast(`「${task.name}」${verdict.message}`, 'success');
-      } else {
-        UI.setToast(`「${task.name}」签到失败：${verdict.message}`, 'error');
-      }
     } catch (err) {
       verdict = { success: false, message: '异常：' + err.message };
-      UI.setToast('签到异常：' + err.message, 'error');
     }
 
-    // 签到结束：移除"签到中"状态，结果转入 _results 展示（15 秒后自动清除）
-    delete this._running[task.id];
-    this._results[task.id] = verdict;
-    setTimeout(() => {
-      if (this._results[task.id]) {
-        delete this._results[task.id];
-        this.render();
-      }
-    }, 15000);
+    if (verdict.success) {
+      task.lastSignDate = DateUtil.today();
+      task.lastError = '';
+      task.lastErrorDate = '';
+      await this._persist();
+      UI.setToast(`「${task.name}」${verdict.message}`, 'success');
+    } else {
+      task.lastError = verdict.message;
+      task.lastErrorDate = DateUtil.today();
+      await this._persist();
+      UI.setToast(`「${task.name}」签到失败：${verdict.message}`, 'error');
+    }
+    // 写签到记录；失败时主进程发系统通知（同任务同天只发一次）
+    try {
+      await window.workbench.logSignResult({
+        taskId: task.id,
+        taskName: task.name,
+        success: verdict.success,
+        message: verdict.message
+      });
+    } catch (e) {}
 
+    delete this._running[task.id];
     this.render();
   },
 
@@ -275,19 +291,39 @@ window.Sign = {
     }
   },
 
-  async _signAll() {
+  /**
+   * 自动签到统一入口：定时 / 启动补签 / 网络恢复都走这里，防止并发重入与短时间重复触发
+   * @param {string} reason 触发原因（仅用于日志）
+   * @param {number} minGapMs 与上次自动签到的最小间隔（0 表示不限制）
+   * @param {boolean} silent 是否静默（补签不打扰用户，定时触发仍给 Toast）
+   */
+  async _autoSign(reason, minGapMs = 0, silent = false) {
+    if (this._autoRunning) return;
+    const now = Date.now();
+    if (minGapMs && this._lastAutoAt && now - this._lastAutoAt < minGapMs) return;
+    this._lastAutoAt = now;
+    this._autoRunning = true;
+    try {
+      console.log(`[签到] ${reason}：检查未签任务`);
+      await this._signAll(silent);
+    } finally {
+      this._autoRunning = false;
+    }
+  },
+
+  async _signAll(silent = false) {
     // 跳过今日已签的任务（lastSignDate 持久化记录）
     const today = DateUtil.today();
     const pending = this._tasks.filter((t) => t.lastSignDate !== today);
     if (pending.length === 0) {
-      UI.setToast('所有任务今日均已签到', 'info');
+      if (!silent) UI.setToast('所有任务今日均已签到', 'info');
       return;
     }
     for (const task of pending) {
       await this._doSign(task);
       await new Promise(r => setTimeout(r, 500));
     }
-    UI.setToast('全部签到任务执行完毕', 'success');
+    if (!silent) UI.setToast('全部签到任务执行完毕', 'success');
   },
 
   async _calibrateWorkbuddy(task) {
@@ -337,6 +373,36 @@ window.Sign = {
     wrap.appendChild(actions);
 
     UI.openModal('删除确认', wrap);
+  },
+
+  /** 签到记录弹窗：展示成功/失败历史（最新在前） */
+  async _openLogModal() {
+    let logs = [];
+    try {
+      const saved = await window.workbench.readData('sign-log.json');
+      logs = Array.isArray(saved) ? saved : [];
+    } catch (e) {}
+
+    const wrap = UI.el('div', 'sign-log-modal');
+    if (logs.length === 0) {
+      wrap.appendChild(UI.el('div', 'empty-tip', '暂无签到记录'));
+    } else {
+      const list = UI.el('div', 'sign-log-list');
+      logs.slice(0, 100).forEach((item) => {
+        const row = UI.el('div', 'sign-log-row');
+        const main = UI.el('div', 'sign-log-main');
+        main.appendChild(UI.el('span', 'sign-log-name', item.taskName || '未命名任务'));
+        main.appendChild(UI.el('span', 'sign-log-time', `${item.date || ''} ${item.time || ''}`.trim()));
+        row.appendChild(main);
+        row.appendChild(UI.el('span',
+          'sign-log-badge ' + (item.success ? 'ok' : 'fail'),
+          item.success ? '成功' : '失败'));
+        row.appendChild(UI.el('div', 'sign-log-msg', item.message || ''));
+        list.appendChild(row);
+      });
+      wrap.appendChild(list);
+    }
+    UI.openModal('签到记录', wrap);
   },
 
   _openEditModal(task) { this._openFormModal(task); },

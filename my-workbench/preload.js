@@ -233,6 +233,13 @@ contextBridge.exposeInMainWorld('workbench', {
   setSignSchedule: (conf) => ipcRenderer.invoke('sign:schedule-set', conf),
 
   /**
+   * 记录签到结果：写入签到记录文件，失败时由主进程发系统通知（同任务同天只通知一次）
+   * @param {{taskId: string, taskName: string, success: boolean, message: string}} entry
+   * @returns {Promise<{success: boolean, error?: string}>}
+   */
+  logSignResult: (entry) => ipcRenderer.invoke('sign:log-result', entry),
+
+  /**
    * 按程序名自动定位 exe 路径（跨电脑迁移：任务里记录的路径不存在时兜底查找）
    * @param {{procName: string, exePath?: string}} params
    * @returns {Promise<{found: boolean, path: string}>}

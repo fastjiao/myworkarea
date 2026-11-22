@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, session, screen, Menu, net, Tray, nativeImage, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, screen, Menu, net, Tray, nativeImage, nativeTheme, Notification } = require('electron');
 const { exec, fork } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -33,7 +33,7 @@ if (app.isPackaged) {
 }
 
 // 允许读写的数据文件白名单（防止渲染进程通过文件名参数访问任意文件）
-const ALLOWED_FILES = ['apps.json', 'events.json', 'settings.json', 'sign-tasks.json', 'bg-run.json', 'sign-schedule.json'];
+const ALLOWED_FILES = ['apps.json', 'events.json', 'settings.json', 'sign-tasks.json', 'bg-run.json', 'sign-schedule.json', 'sign-session-cookies.json', 'sign-log.json'];
 
 // 每个数据文件对应的默认值（文件不存在或损坏时使用）
 const DEFAULT_VALUES = {
@@ -44,8 +44,20 @@ const DEFAULT_VALUES = {
   // 「关闭后继续后台运行」独立文件（主进程持有，避免与渲染进程的 settings.json 互相覆盖）
   'bg-run.json': { enabled: false },
   // 定时自动签到配置：enabled=是否开启，time=每天触发时间（HH:MM，24 小时制）
-  'sign-schedule.json': { enabled: false, time: '09:00' }
+  'sign-schedule.json': { enabled: false, time: '09:00' },
+  // 签到记录（成功/失败历史，最新在前；由 sign:log-result 写入）
+  'sign-log.json': [],
+  // 签到 session 的 Cookie 快照（含会话级 Cookie，重启回填用；见 _hwSaveSessionCookies）
+  'sign-session-cookies.json': []
 };
+
+/** 本地时区的 YYYY-MM-DD（与渲染层 DateUtil.today() 口径一致，避免 UTC 跨日误判） */
+function localDateStr(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 
 // 签到窗口管理（持久化 Cookie 实现免登录）
 
@@ -174,6 +186,8 @@ function getOrCreateSignWindow(taskId, url) {
 
   win.on('closed', () => {
     SIGN_WINDOWS.delete(taskId);
+    // 关窗时顺手把 Cookie 落盘（用户刚在窗口里登录完就关窗，也能保住登录态）
+    _hwSaveSessionCookies();
   });
 
   // 加载（远程网页 or 本地 HTML 文件，自动识别）
@@ -2281,14 +2295,19 @@ ipcMain.handle('sign:fetch-cookie-wps', async () => {
 });
 
 // 华为云开发者社区「成长中心」签到（HTTP 接口路线）
-// 原理：一键登录抓 .huaweicloud.com Cookie → ① GET /api/get-ainfo 取 csrf 凭证
-//       → ② GET get-personal-info（fwdu 路径需 csrf 头）取 memAlias（华为云账号名）
-//       → ③ POST growth/sign（body {account_name}）→ 按 error_code 判定签到结果。
+// 原理：一键登录后 session 持久化 .huaweicloud.com Cookie
+//       → ① POST devdata/api/get-ainfo 取响应头里的 csrf 凭证（官方成长中心页面就是 POST，
+//         GET 会返回 404 页面导致"未获取到 csrf"——已按官方 SDK 行为修正；另兜底 developer 域同源 GET）
+//       → ② 取华为云账号名：get-ainfo 响应体 → GET growth/user-info → GET get-personal-info
+//         （fwdu 路径的请求都要带 csrf 头）
+//       → ③ POST growth/sign（csrf 头 + body {account_name}）→ 按 error_code 判定签到结果。
 //       面向普通用户：登录即可用，账号名自动获取，无需手填。
 
 /** 华为云开发者社区接口域名与关键路径 */
 const HW_GROW_API = 'https://devdata.huaweicloud.com';
+const HW_GROW_PAGE = 'https://developer.huaweicloud.com';
 const HW_GROW_GET_AINFO_PATH = '/api/get-ainfo';
+const HW_GROW_USER_INFO_PATH = '/rest/developer/fwdu/rest/developer/user/hdcommunitysoservice/v1/growth/user-info';
 const HW_GROW_PERSONAL_INFO_PATH = '/rest/developer/fwdu/rest/developer/user/hdcommunityservice/v1/member/get-personal-info';
 const HW_GROW_SIGN_PATH = '/rest/developer/fwdu/rest/developer/user/hdcommunitysoservice/v1/growth/sign';
 const HW_GROW_URL = 'https://developer.huaweicloud.com/grow';
@@ -2303,41 +2322,188 @@ async function _hwExportCookie() {
   return all.filter((c) => String(c.domain).replace(/^\./, '').endsWith('huaweicloud.com')).map((c) => c.name + '=' + c.value).join('; ');
 }
 
+// ===== 签到 session 登录态持久化（解决"关掉就要重新登录"）=====
+// 背景：Chromium/Electron 退出后会丢弃「会话 Cookie」（没有过期时间的 Cookie），
+//       而华为云登录态很大程度依赖会话级 Cookie（SessionID / SSO* / IAMIdentity 等）。
+// 方案：
+//   1. 登录成功 / 签到 / 保活 / 关窗时，把 session 里全部 Cookie（含会话级）落盘；
+//   2. 启动时回填，并给会话级 Cookie 补一个远期过期时间，重启后登录态还在；
+//   3. 登录态仍失效时，用 CAS 票据（TGT-*/TGTX-*）访问 auth 登录地址静默换新会话，
+//      官方页面（VUE_APP_LOGINURL=https://auth.huaweicloud.com）用的就是 /authui/login?service=... 这条链。
+const SIGN_COOKIE_FILE = 'sign-session-cookies.json';
+
+/** 把签到 session 的全部 Cookie 快照落盘（含会话级 Cookie） */
+async function _hwSaveSessionCookies() {
+  try {
+    const all = await getSignSession().cookies.get({});
+    if (!Array.isArray(all) || !all.length) return;
+    writeData(SIGN_COOKIE_FILE, all.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      secure: !!c.secure,
+      httpOnly: !!c.httpOnly,
+      sameSite: c.sameSite || 'unspecified',
+      expirationDate: c.session ? null : (typeof c.expirationDate === 'number' ? c.expirationDate : null)
+    })));
+  } catch (e) {}
+}
+
+/** 启动时回填 Cookie 快照：会话级 Cookie 补 400 天有效期，避免重启丢失 */
+async function _hwRestoreSessionCookies() {
+  try {
+    const data = readData(SIGN_COOKIE_FILE);
+    if (!Array.isArray(data) || !data.length) return;
+    const sess = getSignSession();
+    const now = Date.now() / 1000;
+    const far = now + 400 * 24 * 3600;
+    let n = 0;
+    for (const c of data) {
+      if (!c || !c.name || !c.domain) continue;
+      if (c.expirationDate && c.expirationDate < now) continue; // 已过期的持久 Cookie 不再回填
+      const host = String(c.domain).replace(/^\./, '');
+      const details = {
+        url: (c.secure ? 'https://' : 'http://') + host + (c.path || '/'),
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path || '/',
+        secure: !!c.secure,
+        httpOnly: !!c.httpOnly,
+        expirationDate: c.expirationDate || far
+      };
+      if (c.sameSite === 'lax' || c.sameSite === 'strict' || c.sameSite === 'no_restriction') details.sameSite = c.sameSite;
+      try { await sess.cookies.set(details); n++; } catch (e) {}
+    }
+    if (n) console.log('[签到] 已回填 ' + n + ' 条签到 Cookie（跨重启保持登录态）');
+  } catch (e) {
+    console.warn('[签到] 回填 Cookie 失败:', e.message);
+  }
+}
+
+/** 华为云统一登录地址（带 service 回跳）：CAS 票据有效时会静默 302 回 grow，无需密码/短信 */
+const HW_GROW_AUTH_LOGIN = 'https://auth.huaweicloud.com/authui/login?service=' + encodeURIComponent(HW_GROW_URL) + '&locale=zh-cn';
+
+/**
+ * 用已保存的登录票据静默续期华为云登录态（不弹窗、不需要用户操作）
+ * @returns {Promise<boolean>} 是否续期成功（成功后会把最新 Cookie 落盘）
+ */
+async function _hwTrySilentRenew() {
+  const win = new BrowserWindow({ show: false, webPreferences: { session: getSignSession(), contextIsolation: true, nodeIntegration: false } });
+  try {
+    // 网络卡住时最多等 15 秒，避免签到流程被挂死
+    await Promise.race([win.loadURL(HW_GROW_AUTH_LOGIN), new Promise((r) => setTimeout(r, 15000))]);
+    await new Promise((r) => setTimeout(r, 2000));
+    const finalUrl = win.webContents.getURL();
+    if (!finalUrl.includes('developer.huaweicloud.com/grow')) return false;
+    const cookies = await getSignSession().cookies.get({});
+    if (!cookies.some((c) => c.name === 'IAMIdentity' && c.value)) return false;
+    await _hwSaveSessionCookies();
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    if (!win.isDestroyed()) win.destroy();
+  }
+}
+
 /** 华为云签到注入页内执行的 JS（在 grow 页面上下文 fetch 签到接口，浏览器自动带全部认证） */
 const HW_GROW_SIGN_JS = `(async () => {
     const API = 'https://devdata.huaweicloud.com';
+    const PAGE = 'https://developer.huaweicloud.com';
     const pick = (o, ks) => {
       if (!o) return '';
       for (const k of ks) if (o[k] != null && o[k] !== '') return String(o[k]);
-      if (o.data && typeof o.data === 'object') for (const k of ks) if (o.data[k] != null && o.data[k] !== '') return String(o.data[k]);
+      for (const sub of ['data', 'userInfo', 'result']) {
+        if (o[sub] && typeof o[sub] === 'object') for (const k of ks) if (o[sub][k] != null && o[sub][k] !== '') return String(o[sub][k]);
+      }
       return '';
     };
-    try {
-      const ainfoRes = await fetch(API + '${HW_GROW_GET_AINFO_PATH}', { credentials: 'include' });
-      if (ainfoRes.status >= 300 && ainfoRes.status < 400) return { ok: false, message: '登录态无效（get-ainfo 重定向 ' + ainfoRes.status + '），请重新登录' };
-      const csrf = ainfoRes.headers.get('csrf') || '';
-      let accountName = '';
-      try { accountName = pick(await ainfoRes.json(), ['memAlias', 'account_name', 'account', 'alias']); } catch (e) {}
-      if (!accountName) {
-        if (!csrf) return { ok: false, message: '未获取到 csrf 凭证，请重新登录' };
-        const piRes = await fetch(API + '${HW_GROW_PERSONAL_INFO_PATH}', { headers: { csrf }, credentials: 'include' });
-        try { accountName = pick(await piRes.json(), ['memAlias', 'account_name', 'alias']); } catch (e) {}
-        if (!accountName) return { ok: false, message: '未获取到账号名，请重新登录' };
+    const parseJson = (t) => { try { return JSON.parse(t); } catch (e) { return null; } };
+    const clean = (t) => String(t == null ? '' : t).replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();
+    const snippet = (t) => { const c = clean(t); return c ? c.slice(0, 140) : '(空响应体)'; };
+    let csrf = '';
+    // ① 取 csrf 凭证：官方页面用 POST devdata/api/get-ainfo，csrf 在响应头里（GET 只会返回 404 页）
+    //    兜底：developer 域同源 GET/POST（浏览器扩展验证过 GET 可用）；返回 get-ainfo 响应体（含账号信息时可直接用）
+    const fetchAinfo = async () => {
+      csrf = '';
+      for (const req of [
+        () => fetch(API + '${HW_GROW_GET_AINFO_PATH}', { method: 'POST', headers: { 'content-type': 'text/plain' }, credentials: 'include' }),
+        () => fetch(PAGE + '${HW_GROW_GET_AINFO_PATH}', { credentials: 'include' }),
+        () => fetch(PAGE + '${HW_GROW_GET_AINFO_PATH}', { method: 'POST', headers: { 'content-type': 'text/plain' }, credentials: 'include' })
+      ]) {
+        try {
+          const res = await req();
+          const token = res.headers.get('csrf') || '';
+          let body = null;
+          try { body = await res.json(); } catch (e) { body = null; }
+          if (token) { csrf = token; return body; }
+        } catch (e) {}
       }
-      const signRes = await fetch(API + '${HW_GROW_SIGN_PATH}', {
+      return null;
+    };
+    // 业务接口统一走这里：自动带 csrf 头；403 提示 csrf 过期时重取凭证重试一次（与官方 SDK 行为一致）
+    const callApi = async (path, init) => {
+      const send = () => fetch(API + path, Object.assign({}, init, { credentials: 'include', headers: Object.assign({}, (init && init.headers) || {}, csrf ? { csrf: csrf } : {}) }));
+      let res = await send();
+      let text = '';
+      try { text = await res.text(); } catch (e) {}
+      if (res.status === 403 && /csrf/i.test(text)) {
+        await fetchAinfo();
+        if (csrf) { res = await send(); try { text = await res.text(); } catch (e) {} }
+      }
+      return { status: res.status, text: text };
+    };
+    try {
+      const ainfo = await fetchAinfo();
+      if (!csrf) return { ok: false, message: '未获取到 csrf 凭证，登录态可能失效，请重新登录' };
+      // ② 账号名：优先 growth/user-info（已验证接口，字段就是 account_name）→ get-ainfo 响应体 → get-personal-info
+      let accountName = '', nameDiag = '';
+      try {
+        const r = await callApi('${HW_GROW_USER_INFO_PATH}');
+        if (r.status === 403 && /not login/i.test(r.text)) return { ok: false, message: '登录态无效，请重新登录' };
+        accountName = pick(parseJson(r.text), ['account_name', 'accountName', 'userName', 'name', 'memAlias', 'memName']);
+        nameDiag = 'user-info HTTP ' + r.status;
+      } catch (e) { nameDiag = 'user-info 网络错误'; }
+      if (!accountName) {
+        accountName = pick(ainfo, ['memAlias', 'memName', 'account_name', 'accountName', 'account', 'alias']);
+        if (accountName) nameDiag = nameDiag + '(改用 get-ainfo 响应体)';
+      }
+      if (!accountName) {
+        try {
+          const r = await callApi('${HW_GROW_PERSONAL_INFO_PATH}');
+          if (r.status === 403 && /not login/i.test(r.text)) return { ok: false, message: '登录态无效，请重新登录' };
+          accountName = pick(parseJson(r.text), ['memAlias', 'memName', 'account_name', 'alias']);
+          nameDiag = nameDiag + ', personal-info HTTP ' + r.status;
+        } catch (e) { nameDiag = nameDiag + ', personal-info 网络错误'; }
+      }
+      if (!accountName) return { ok: false, message: '未获取到账号名（' + nameDiag + '），请重新登录' };
+      // ③ 先查签到状态（官方页面加载时就是先 GET sign）：sign_flag=1 表示今天已签
+      let flagDiag = '';
+      try {
+        const r = await callApi('${HW_GROW_SIGN_PATH}');
+        flagDiag = '；GET sign HTTP ' + r.status;
+        if (r.status === 403 && /not login/i.test(r.text)) return { ok: false, message: '登录态无效，请重新登录' };
+        const sb = parseJson(r.text);
+        const sf = (sb && sb.sign_flag) || (sb && sb.data && sb.data.sign_flag);
+        if (sf === 1) return { ok: true, message: '今日已签到', alreadySigned: true };
+      } catch (e) { flagDiag = '；GET sign 网络错误'; }
+      // ④ 执行签到：POST growth/sign（csrf 头 + JSON body {account_name}）→ 按 error_code 判定
+      const r = await callApi('${HW_GROW_SIGN_PATH}', {
         method: 'POST',
-        headers: { 'content-type': 'application/json;charset=UTF-8' },
-        body: JSON.stringify({ account_name: accountName }),
-        credentials: 'include'
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ account_name: accountName })
       });
-      let signBody = null;
-      try { signBody = await signRes.json(); } catch (e) {}
+      if (r.status === 403 && /not login/i.test(r.text)) return { ok: false, message: '登录态无效，请重新登录' };
+      if (r.status === 403 && /csrf/i.test(r.text)) return { ok: false, message: 'csrf 校验未通过，请重新登录' };
+      const signBody = parseJson(r.text);
       const ec = (signBody && signBody.error_code) || (signBody && signBody.data && signBody.data.error_code) || '';
       if (ec === 'HD.67510032' || ec === 'HD.67520011') return { ok: true, message: '今日已签到', alreadySigned: true };
       if (ec === 'HD.67504001') return { ok: false, message: '账号未实名认证，无法签到。请先在华为云账号中心完成实名认证' };
-      if (ec) return { ok: false, message: (signBody && (signBody.error_msg || signBody.msg || signBody.message)) || ('错误码 ' + ec) };
-      if (signRes.status === 200) return { ok: true, message: '签到成功' };
-      return { ok: false, message: 'HTTP ' + signRes.status };
+      if (ec && ec !== 'HD.00000000') return { ok: false, message: (signBody && (signBody.error_msg || signBody.msg || signBody.message)) || ('错误码 ' + ec) };
+      if (r.status === 200) return { ok: true, message: '签到成功' };
+      return { ok: false, message: '签到失败（HTTP ' + r.status + flagDiag + '）：' + snippet(r.text) };
     } catch (e) {
       return { ok: false, message: e.message + '（页面：' + location.href + '）' };
     }
@@ -2396,25 +2562,39 @@ async function _hwWaitLogin(timeout = 120000) {
 
 /**
  * 华为云成长中心签到
- * 原理：签到前把 task.cookie 注入 session 补齐登录态 → 隐藏窗口加载 grow 页面 → 页面上下文 fetch 签到
- *       登录态无效时自动弹出登录窗口，登录完成后自动重试签到，无需用户手动再点一次
+ * 原理：隐藏窗口加载 grow 页面 → 页面上下文 fetch 签到（与浏览器手动签到一致）
+ *       登录态无效时：① 先用保存的票据静默续期（不打扰用户）→ ② 仍不行才弹登录窗口，
+ *       登录完成后自动重试签到；每次结束都落盘 Cookie，重启后免登录。
  */
 ipcMain.handle('sign:hwgrow-sign', async () => {
   let result = await _hwDoSignCore();
 
-  // 登录态无效 → 自动弹登录窗口，登录完成后自动重试签到
   if (_hwIsAuthInvalid(result)) {
-    const loggedIn = await _hwWaitLogin();
-    if (loggedIn) {
+    // ① 先尝试静默续期（华为云登录票据通常可用约 400 天，续期成功就完全不用用户操作）
+    console.log('[华为云签到] 登录态无效，尝试静默续期…');
+    const renewed = await _hwTrySilentRenew();
+    if (renewed) {
+      console.log('[华为云签到] 静默续期成功，重试签到');
       result = await _hwDoSignCore();
-      if (result.ok) {
-        result.cookie = await _hwExportCookie();
+    }
+
+    // ② 仍然无效 → 弹登录窗口，用户登录后自动重试
+    if (_hwIsAuthInvalid(result)) {
+      const loggedIn = await _hwWaitLogin();
+      if (loggedIn) {
+        await _hwSaveSessionCookies();
+        result = await _hwDoSignCore();
+      } else {
+        result.message = '登录态无效，已打开登录窗口但未检测到登录完成，请手动登录后重试';
       }
-    } else {
-      result.message = '登录态无效，已打开登录窗口但未检测到登录完成，请手动登录后重试';
     }
   }
 
+  if (result.ok) {
+    try { result.cookie = await _hwExportCookie(); } catch (e) {}
+  }
+  // 无论成败都落盘当前 Cookie（会话级 Cookie 不会自己持久化，这是重启免登录的关键）
+  await _hwSaveSessionCookies();
   return result;
 });
 
@@ -3426,7 +3606,7 @@ function startSignScheduler() {
       return;
     }
     const tasks = readData('sign-tasks.json');
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localDateStr();
     const pending = Array.isArray(tasks) ? tasks.filter(t => t.lastSignDate !== today) : [];
     if (pending.length === 0) {
       console.log('[签到调度] 今日全部已签，跳过');
@@ -3447,7 +3627,9 @@ function stopSignScheduler() {
 
 /**
  * 华为云成长中心登录态保活：定期后台静默加载 grow 页面刷新 session
- * 避免 session 里的 cookie 长期不用被服务端失效；签到前也会注入 task.cookie 兜底
+ * - 会话仍有效：顺手把最新 Cookie 落盘（会话级 Cookie 需要手动持久化）
+ * - 会话已失效：用保存的票据静默续期，不打扰用户
+ * 华为云网页会话通常只能活几小时，所以保活间隔从 4 小时缩短到 1 小时。
  */
 let hwKeepAliveTimer = null;
 function startHwGrowKeepAlive() {
@@ -3461,13 +3643,19 @@ function startHwGrowKeepAlive() {
       try {
         await win.loadURL(HW_GROW_URL);
         await new Promise((r) => setTimeout(r, 1500));
+        const finalUrl = win.webContents.getURL();
+        if (finalUrl.includes('developer.huaweicloud.com/grow')) {
+          await _hwSaveSessionCookies();
+        } else if (await _hwTrySilentRenew()) {
+          console.log('[华为云保活] 登录态已过期，已用票据静默续期');
+        }
       } finally {
         if (!win.isDestroyed()) win.destroy();
       }
     } catch (e) {}
   };
   doKeepAlive();
-  hwKeepAliveTimer = setInterval(doKeepAlive, 4 * 60 * 60 * 1000);
+  hwKeepAliveTimer = setInterval(doKeepAlive, 60 * 60 * 1000);
 }
 
 // 定时签到配置读写 + exe 路径定位 IPC
@@ -3483,6 +3671,36 @@ ipcMain.handle('sign:schedule-set', async (event, conf) => {
   writeData('sign-schedule.json', next);
   startSignScheduler();
   return { success: true, value: next };
+});
+
+/**
+ * 记录一次签到结果：写入 data/sign-log.json（最新在前，最多保留 500 条）。
+ * 失败时发 Windows 系统通知，同一任务同一天只通知一次（启动补签 + 定点签到可能重复触发）。
+ */
+ipcMain.handle('sign:log-result', async (event, entry) => {
+  try {
+    const logs = readData('sign-log.json');
+    const list = Array.isArray(logs) ? logs.slice(0, 499) : [];
+    const date = localDateStr();
+    const time = new Date().toTimeString().slice(0, 8);
+    const taskId = (entry && entry.taskId) || '';
+    const taskName = (entry && entry.taskName) || '未命名任务';
+    const success = !!(entry && entry.success);
+    const message = String((entry && entry.message) || '');
+    const hadFailureToday = list.some((x) => x && !x.success && x.taskId === taskId && x.date === date);
+    list.unshift({ date, time, taskId, taskName, success, message });
+    writeData('sign-log.json', list);
+    if (!success && !hadFailureToday && Notification.isSupported()) {
+      new Notification({
+        title: `签到失败：${taskName}`,
+        body: message.slice(0, 120) || '打开教公台查看签到记录',
+        silent: false
+      }).show();
+    }
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
 });
 
 ipcMain.handle('sign:resolve-exe', async (event, { procName, exePath }) => {
@@ -3583,7 +3801,12 @@ function autoDetectWorkBuddySignTask() {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  // Windows 通知需要明确的 AppUserModelID（开发模式 electron.exe 默认 ID 不归属本应用）
+  if (process.platform === 'win32') {
+    try { app.setAppUserModelId('com.jiaogongtai.workbench'); } catch (e) {}
+  }
+
   // 注册外部协议给本应用，使 bytedance:// 等不再弹"没有应用"提示
   // 注意：开发模式下 process.execPath 是 electron.exe，若不传 args，协议触发时
   // electron.exe 会把协议 URL 当作应用路径加载 → "Error launching app"。
@@ -3667,6 +3890,9 @@ app.whenReady().then(() => {
   // 启动定时自动签到调度器（按 sign-schedule.json 配置，每天到点触发）
   startSignScheduler();
 
+  // 回填上次退出时保存的签到 Cookie（含会话级 Cookie），实现「登录一次，重启免登录」
+  await _hwRestoreSessionCookies();
+
   // 华为云成长中心登录态保活（定期后台静默刷新 session，减少签到时登录态失效）
   startHwGrowKeepAlive();
 
@@ -3681,6 +3907,8 @@ app.whenReady().then(() => {
 // 真正退出前放行 close 拦截（托盘退出 / 菜单退出 / 系统退出都会触发）
 app.on('before-quit', () => {
   quitting = true;
+  // 退出前尽力再落盘一次签到 Cookie（会话级 Cookie 不会自动持久化）
+  _hwSaveSessionCookies();
   // 清理注册的外部协议（避免注册表残留）
   // 注册时传了 args，清理时也必须传相同 args 才能匹配注册表项
   BLOCKED_PROTOCOLS.forEach((p) => {
