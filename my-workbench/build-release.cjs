@@ -42,7 +42,7 @@ const baseConfig = {
 };
 
 async function buildVariant(variant, extraResources) {
-  const outDir = path.join(RELEASE_ROOT, `教公台-V${VER}-${variant}`);
+  const outDir = path.join(RELEASE_ROOT, `软件自动签到-V${VER}-${variant}`);
   console.log(`\n========== 构建 ${variant} -> ${outDir} ==========`);
   if (fs.existsSync(outDir)) {
     console.log(`清理旧产物: ${outDir}`);
@@ -77,7 +77,7 @@ async function buildVariant(variant, extraResources) {
 
   console.log('\n========== 全部完成 ==========');
   for (const v of ['网络版', '自用版']) {
-    const dir = path.join(RELEASE_ROOT, `教公台-V${VER}-${v}`);
+    const dir = path.join(RELEASE_ROOT, `软件自动签到-V${VER}-${v}`);
     for (const f of fs.readdirSync(dir)) {
       if (f.endsWith('.exe') && !f.endsWith('elevate.exe')) {
         const stat = fs.statSync(path.join(dir, f));

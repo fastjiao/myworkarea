@@ -25,6 +25,9 @@ const DATA_DIR = app.isPackaged
 // 必须在 app ready 之前、任何 session 创建前调用。
 app.setPath('userData', path.join(DATA_DIR, 'user-data'));
 
+// 应用图标（开发模式读取 resources/icon.ico；打包后 exe 图标由 electron-builder 注入）
+const APP_ICON_PATH = path.join(__dirname, 'resources', 'icon.ico');
+
 // 打包后禁用 GPU 合成：消除全屏透明置顶窗口（坐标拾取器）在 DWM 合成时 GPU 进程崩溃
 // 仅禁用合成层（保留 GPU 光栅化），主窗口 webview 文字/图片仍用 GPU 渲染，软件合成 60fps 无压力
 // 开发版不受影响（DevTools/未最大化主窗口使合成区域小，不触发崩溃）
@@ -333,14 +336,20 @@ function showMainWindow() {
 /**
  * 创建系统托盘
  * 说明：「关闭后继续后台运行」时窗口被隐藏，托盘是用户找回窗口 / 退出的入口。
- *       图标取应用 exe 关联图标（打包后即应用图标，开发模式为 Electron 图标）。
+ *       优先取内置图标 resources/icon.ico，读取失败时回退到 exe 关联图标。
  */
 function createTray() {
-  app.getFileIcon(process.execPath, { size: 'small' })
-    .catch(() => null)
-    .then((img) => {
+  // 优先使用内置图标 resources/icon.ico；读取失败时回退到 exe 关联图标
+  let localIcon = null;
+  try {
+    if (fs.existsSync(APP_ICON_PATH)) localIcon = nativeImage.createFromPath(APP_ICON_PATH);
+  } catch (_) { /* 忽略读取异常，走回退 */ }
+  const iconPromise = (localIcon && !localIcon.isEmpty())
+    ? Promise.resolve(localIcon)
+    : app.getFileIcon(process.execPath, { size: 'small' }).catch(() => null);
+  iconPromise.then((img) => {
       tray = new Tray(img && !img.isEmpty() ? img : nativeImage.createEmpty());
-      tray.setToolTip('教公台-阡稻工作室');
+      tray.setToolTip('软件自动签到');
       tray.setContextMenu(Menu.buildFromTemplate([
         { label: '显示主面板', click: showMainWindow },
         { type: 'separator' },
@@ -372,7 +381,8 @@ function createWindow() {
     height: 760,
     minWidth: 860,
     minHeight: 600,
-    title: '教公台-阡稻工作室',
+    title: '软件自动签到',
+    icon: fs.existsSync(APP_ICON_PATH) ? APP_ICON_PATH : undefined,
     // Windows 原生集成：隐藏系统标题栏但保留系统绘制的最小/最大/关闭按钮（Win10/11 风格）。
     // 系统接管 Aero Snap（拖边缘半屏/最大化）、Win+方向键、Win11 Snap Layouts、双击最大化、任务栏缩略图。
     // 代价：窗口本身为矩形（Win11 自动系统圆角，Win10 直角），失去 transparent 时代的"漂浮圆角阴影"美学。
@@ -3740,8 +3750,8 @@ function buildChineseMenu() {
             dialog.showMessageBox({
               type: 'info',
               title: '关于',
-              message: '教公台-阡稻工作室',
-              detail: '教公台桌面应用'
+              message: '软件自动签到',
+              detail: '软件自动签到桌面应用'
             });
           }
         }
@@ -3999,7 +4009,7 @@ ipcMain.handle('sign:log-result', async (event, entry) => {
     if (!success && !hadFailureToday && Notification.isSupported()) {
       new Notification({
         title: `签到失败：${taskName}`,
-        body: message.slice(0, 120) || '打开教公台查看签到记录',
+        body: message.slice(0, 120) || '打开软件自动签到查看签到记录',
         silent: false
       }).show();
     }
