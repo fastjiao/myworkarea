@@ -220,6 +220,39 @@ contextBridge.exposeInMainWorld('workbench', {
   fetchSignCookieHwgrow: () => ipcRenderer.invoke('sign:fetch-cookie-hwgrow'),
 
   /**
+   * 执行光鸭·臻影社每日签到（隐藏窗口过站点校验 → 点击站点签到按钮）
+   * @param {{ cookie?: string }} params 任务里保存的 guangya.net Cookie 文本
+   * @returns {Promise<{ok: boolean, message?: string, alreadySigned?: boolean, cookie?: string}>}
+   */
+  executeGuangyaSign: (params) => ipcRenderer.invoke('sign:guangya-sign', params),
+
+  /**
+   * 抓取所有 guangya.net 域名的 Cookie，并返回是否已带 WordPress 登录态
+   * @returns {Promise<{success: boolean, loggedIn?: boolean, cookie?: string, count?: number, message?: string}>}
+   */
+  fetchSignCookieGuangya: () => ipcRenderer.invoke('sign:fetch-cookie-guangya'),
+
+  /**
+   * 执行光鸭社（Xiuno BBS 论坛）每日签到（隐藏窗口点「每日签到」入口 + 「立即签到」）
+   * @param {{ cookie?: string }} params 任务里保存的 guangyashe.com Cookie 文本
+   * @returns {Promise<{ok: boolean, message?: string, alreadySigned?: boolean, cookie?: string}>}
+   */
+  executeGuangyasheSign: (params) => ipcRenderer.invoke('sign:guangyashe-sign', params),
+
+  /**
+   * 抓取所有 guangyashe.com 域名的 Cookie，并返回是否已带登录 token
+   * @returns {Promise<{success: boolean, loggedIn?: boolean, cookie?: string, count?: number, message?: string}>}
+   */
+  fetchSignCookieGuangyashe: () => ipcRenderer.invoke('sign:fetch-cookie-guangyashe'),
+
+  /**
+   * 删除签到任务（同时登记到「已删除名单」，自动预置逻辑不再补回）
+   * @param {string} id 任务 id
+   * @returns {Promise<{success: boolean, message?: string}>}
+   */
+  removeSignTask: (id) => ipcRenderer.invoke('sign:remove-task', id),
+
+  /**
    * 读取定时自动签到配置
    * @returns {Promise<{enabled: boolean, time: string}>}
    */

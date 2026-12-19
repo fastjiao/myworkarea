@@ -209,6 +209,26 @@ window.Sign = {
           success: res.ok,
           message: res.message || (res.ok ? '签到成功' : '签到失败')
         };
+      } else if (task.taskType === 'guangya') {
+        const res = await window.workbench.executeGuangyaSign({ cookie: task.cookie || '' });
+        if (res && res.ok && res.cookie) {
+          task.cookie = res.cookie;
+          await this._persist();
+        }
+        verdict = {
+          success: !!(res && res.ok),
+          message: (res && res.message) || (res && res.ok ? '签到成功' : '签到失败')
+        };
+      } else if (task.taskType === 'guangyashe') {
+        const res = await window.workbench.executeGuangyasheSign({ cookie: task.cookie || '' });
+        if (res && res.ok && res.cookie) {
+          task.cookie = res.cookie;
+          await this._persist();
+        }
+        verdict = {
+          success: !!(res && res.ok),
+          message: (res && res.message) || (res && res.ok ? '签到成功' : '签到失败')
+        };
       } else {
         // 通用 HTTP 接口签到
         const res = await window.workbench.executeHttpSign({
@@ -362,8 +382,11 @@ window.Sign = {
     const confirmBtn = UI.el('button', 'btn btn-primary sign-confirm-del', '删除');
     confirmBtn.type = 'button';
     confirmBtn.addEventListener('click', async () => {
+      // 走主进程删除：同时写入「已删除名单」，自动预置逻辑下次启动不会再补回来
+      try {
+        await window.workbench.removeSignTask(task.id);
+      } catch (e) {}
       this._tasks = this._tasks.filter(t => t.id !== task.id);
-      await this._persist();
       UI.closeModal();
       this.render();
       UI.setToast(`已删除「${task.name}」`, 'success');
@@ -417,6 +440,8 @@ window.Sign = {
       { value: 'workbuddy', label: 'WorkBuddy 领积分', desc: '从进程内存提取 token' },
       { value: 'panghebox', label: '胖盒云电脑', desc: 'HTTP 接口静默签到' },
       { value: 'hwgrow', label: '华为云开发者社区', desc: '每日签到领成长值' },
+      { value: 'guangya', label: '光鸭·臻影社', desc: '每日签到领积分' },
+      { value: 'guangyashe', label: '光鸭社', desc: '论坛每日签到' },
       { value: 'custom', label: '高级：自定义接口', desc: '手动配置 HTTP 接口' },
     ];
 
@@ -476,6 +501,10 @@ window.Sign = {
     optPanghebox.value = 'panghebox';
     const optHwgrow = UI.el('option', '', '华为云开发者社区签到');
     optHwgrow.value = 'hwgrow';
+    const optGuangya = UI.el('option', '', '光鸭·臻影社签到');
+    optGuangya.value = 'guangya';
+    const optGuangyashe = UI.el('option', '', '光鸭社签到');
+    optGuangyashe.value = 'guangyashe';
     const optCustom = UI.el('option', '', '高级：自定义接口');
     optCustom.value = 'custom';
     templateSelect.appendChild(optWps);
@@ -483,6 +512,8 @@ window.Sign = {
     templateSelect.appendChild(optWorkbuddy);
     templateSelect.appendChild(optPanghebox);
     templateSelect.appendChild(optHwgrow);
+    templateSelect.appendChild(optGuangya);
+    templateSelect.appendChild(optGuangyashe);
     templateSelect.appendChild(optCustom);
     // 回填：编辑已有任务时根据 taskType / procName 选对应预设；新增时用 popover 传入的 preset
     let initTpl = preset || 'wps';
@@ -495,6 +526,10 @@ window.Sign = {
       initTpl = 'panghebox';
     } else if (task?.taskType === 'hwgrow') {
       initTpl = 'hwgrow';
+    } else if (task?.taskType === 'guangya') {
+      initTpl = 'guangya';
+    } else if (task?.taskType === 'guangyashe') {
+      initTpl = 'guangyashe';
     } else if (task?.taskType === 'web') {
       initTpl = 'custom';
     }
@@ -741,9 +776,11 @@ window.Sign = {
       const workbuddy = tpl === 'workbuddy';
       const panghebox = tpl === 'panghebox';
       const hwgrow = tpl === 'hwgrow';
+      const guangya = tpl === 'guangya';
+      const guangyashe = tpl === 'guangyashe';
       const custom = tpl === 'custom';
       const needPath = hyperdown;          // 仅 Hyperdown 需要选程序位置
-      const needLogin = wps || custom || hwgrow;     // WPS/华为云/自定义需要登录
+      const needLogin = wps || custom || hwgrow || guangya || guangyashe;     // WPS/华为云/光鸭/光鸭社/自定义需要登录
       urlItem.style.display = custom ? '' : 'none';
       advanced.style.display = custom ? '' : 'none';
       uiaItem.style.display = needPath ? '' : 'none';
@@ -754,6 +791,8 @@ window.Sign = {
       if (workbuddy && !nameInput.value.trim()) nameInput.value = 'WorkBuddy 领积分';
       if (panghebox && !nameInput.value.trim()) nameInput.value = '胖盒云电脑';
       if (hwgrow && !nameInput.value.trim()) nameInput.value = '华为云开发者社区';
+      if (guangya && !nameInput.value.trim()) nameInput.value = '光鸭·臻影社';
+      if (guangyashe && !nameInput.value.trim()) nameInput.value = '光鸭社';
     };
     templateSelect.addEventListener('change', applyTemplate);
     applyTemplate();
@@ -762,14 +801,16 @@ window.Sign = {
     loginBtn.addEventListener('click', async () => {
       const wps = templateSelect.value === 'wps';
       const hwgrow = templateSelect.value === 'hwgrow';
-      // WPS/华为云模式用固定登录地址，自定义模式用用户填的 URL
-      const loginUrl = wps ? 'https://personal-act.wps.cn' : (hwgrow ? 'https://developer.huaweicloud.com/grow' : urlInput.value.trim());
+      const guangya = templateSelect.value === 'guangya';
+      const guangyashe = templateSelect.value === 'guangyashe';
+      // WPS/华为云/光鸭/光鸭社模式用固定登录地址，自定义模式用用户填的 URL
+      const loginUrl = wps ? 'https://personal-act.wps.cn' : (hwgrow ? 'https://developer.huaweicloud.com/grow' : (guangya ? 'https://www.guangya.net/user-sign?tab=signin' : (guangyashe ? 'https://guangyashe.com/user-login.htm' : urlInput.value.trim())));
       if (!/^https?:\/\//i.test(loginUrl)) { UI.setToast('请先填写正确的签到接口地址', 'error'); return; }
       loginBtn.disabled = true;
       cookieStatus.style.color = 'var(--text-muted)';
       cookieStatus.textContent = '请在弹出网页中登录，登录后关掉窗口…';
       try {
-        const openRes = await window.workbench.openSignLogin({ url: loginUrl, fullUrl: hwgrow });
+        const openRes = await window.workbench.openSignLogin({ url: loginUrl, fullUrl: hwgrow || guangya || guangyashe });
         if (!openRes || !openRes.success) {
           cookieStatus.textContent = '打开登录页失败';
           UI.setToast(openRes && openRes.message ? openRes.message : '打开失败', 'error');
@@ -778,11 +819,13 @@ window.Sign = {
         let lastCount = -1, stable = 0;
         for (let i = 0; i < 80; i++) {
           await new Promise(r => setTimeout(r, 1500));
-          // WPS 模式抓所有 .wps.cn 域名 Cookie，自定义模式按 URL 域名过滤
+          // WPS 抓所有 .wps.cn，华为云抓 .huaweicloud.com，光鸭抓 guangya.net（需带 WP 登录态），光鸭社抓 guangyashe.com（需带登录 token），自定义按 URL 域名过滤
           const res = wps
             ? await window.workbench.fetchSignCookieWps()
-            : (hwgrow ? await window.workbench.fetchSignCookieHwgrow() : await window.workbench.fetchSignCookie({ url: loginUrl }));
-          if (res && res.success && res.count > 0) {
+            : (hwgrow ? await window.workbench.fetchSignCookieHwgrow() : (guangya ? await window.workbench.fetchSignCookieGuangya() : (guangyashe ? await window.workbench.fetchSignCookieGuangyashe() : await window.workbench.fetchSignCookie({ url: loginUrl }))));
+          const needToken = guangya || guangyashe;
+          const hasLogin = !!(res && res.success && (needToken ? res.loggedIn : res.count > 0));
+          if (hasLogin) {
             if (res.count === lastCount) stable++; else { stable = 0; lastCount = res.count; }
             cookieStatus.textContent = '检测到登录（' + res.count + ' 项）…';
             if (stable >= 2) {
@@ -844,7 +887,7 @@ window.Sign = {
       if (!name) { UI.setToast('请填写任务名称', 'error'); return; }
 
       const tpl = templateSelect.value;
-      const needLogin = tpl === 'wps' || tpl === 'custom' || tpl === 'hwgrow';
+      const needLogin = tpl === 'wps' || tpl === 'custom' || tpl === 'hwgrow' || tpl === 'guangya' || tpl === 'guangyashe';
       const cookie = cookieInput.value.trim();
       if (needLogin && !cookie) { UI.setToast('请先点「一键登录」', 'error'); return; }
 
@@ -888,6 +931,12 @@ window.Sign = {
         } else if (tpl === 'hwgrow') {
           // 华为云开发者社区签到：只需名称 + Cookie（账号名签到时自动获取）
           data = { taskType: 'hwgrow', name, cookie };
+        } else if (tpl === 'guangya') {
+          // 光鸭·臻影社签到：只需名称 + Cookie（页面内点击签到，Cookie 用于回填登录态）
+          data = { taskType: 'guangya', name, cookie };
+        } else if (tpl === 'guangyashe') {
+          // 光鸭社签到：只需名称 + Cookie（隐藏窗口点「每日签到」→「立即签到」）
+          data = { taskType: 'guangyashe', name, cookie };
         } else {
           // 高级：自定义 HTTP 接口签到
           const url = urlInput.value.trim();

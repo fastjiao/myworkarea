@@ -33,7 +33,7 @@ if (app.isPackaged) {
 }
 
 // 允许读写的数据文件白名单（防止渲染进程通过文件名参数访问任意文件）
-const ALLOWED_FILES = ['apps.json', 'events.json', 'settings.json', 'sign-tasks.json', 'bg-run.json', 'sign-schedule.json', 'sign-session-cookies.json', 'sign-log.json'];
+const ALLOWED_FILES = ['apps.json', 'events.json', 'settings.json', 'sign-tasks.json', 'bg-run.json', 'sign-schedule.json', 'sign-session-cookies.json', 'sign-log.json', 'sign-removed.json'];
 
 // 每个数据文件对应的默认值（文件不存在或损坏时使用）
 const DEFAULT_VALUES = {
@@ -48,7 +48,9 @@ const DEFAULT_VALUES = {
   // 签到记录（成功/失败历史，最新在前；由 sign:log-result 写入）
   'sign-log.json': [],
   // 签到 session 的 Cookie 快照（含会话级 Cookie，重启回填用；见 _hwSaveSessionCookies）
-  'sign-session-cookies.json': []
+  'sign-session-cookies.json': [],
+  // 用户删除过的签到任务 id 名单（自动预置逻辑据此跳过，避免删了又被自动加回来）
+  'sign-removed.json': []
 };
 
 /** 本地时区的 YYYY-MM-DD（与渲染层 DateUtil.today() 口径一致，避免 UTC 跨日误判） */
@@ -1415,6 +1417,32 @@ ipcMain.handle('sign:load-tasks', async () => {
   return readData('sign-tasks.json');
 });
 
+/**
+ * 用户删除签到任务：从 sign-tasks.json 移除，并把任务 id 记入 sign-removed.json
+ * 说明：自动预置（Hyperdown / WorkBuddy）每次启动都会检查有无对应任务，
+ *       若不留删除名单，用户删掉的预置任务下次启动又会被自动加回来。
+ * @param {string} id 任务 id
+ * @returns {Promise<{success: boolean, message?: string}>}
+ */
+ipcMain.handle('sign:remove-task', async (event, id) => {
+  try {
+    const tasks = readData('sign-tasks.json');
+    const list = Array.isArray(tasks) ? tasks : [];
+    writeData('sign-tasks.json', list.filter((t) => t && t.id !== id));
+    if (id) {
+      const removed = readData('sign-removed.json');
+      const arr = Array.isArray(removed) ? removed : [];
+      if (!arr.includes(id)) {
+        arr.push(id);
+        writeData('sign-removed.json', arr);
+      }
+    }
+    return { success: true };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+});
+
 // 网页签到（HTTP 接口请求：Cookie + 直接请求签到接口）
 // 用 Node 原生 http/https，不依赖浏览器，规避渲染进程跨域限制。
 
@@ -2618,6 +2646,284 @@ ipcMain.handle('sign:fetch-cookie-hwgrow', async () => {
   }
 });
 
+// 光鸭·臻影社（WordPress + zibll 主题）每日签到
+// 原理：站点有宝塔 WAF 浏览器校验、签到按钮由主题内联脚本触发（含动态 action/nonce），
+//       纯 HTTP 请求过不了 WAF，所以用隐藏窗口加载站点首页（WAF 由页面 JS 自己通过），
+//       再注入脚本点击站点自己的「签到」按钮并捕获 ajax 响应来判定结果。
+// 登录态：登录窗口（一键登录）写入签到 session；任务里也存一份 cookie 文本，
+//         签到时先回填到 session，重启后仍可用。
+const GUANGYA_URL = 'https://www.guangya.net/';
+const GUANGYA_LOGIN_URL = 'https://www.guangya.net/user-sign?tab=signin';
+
+/** 导出 guangya.net 域 Cookie，并判断是否带 WordPress 登录态 */
+async function _gyExportCookies() {
+  const all = await getSignSession().cookies.get({});
+  const matched = all.filter((c) => {
+    const d = String(c.domain).replace(/^\./, '');
+    return d === 'guangya.net' || d.endsWith('.guangya.net');
+  });
+  return {
+    cookie: matched.map((c) => c.name + '=' + c.value).join('; '),
+    count: matched.length,
+    loggedIn: matched.some((c) => /^wordpress_logged_in_/i.test(String(c.name)) && c.value)
+  };
+}
+
+/** 把任务里保存的 Cookie 文本回填到签到 session */
+async function _gyInjectCookie(cookieStr) {
+  try {
+    const ses = getSignSession();
+    const pairs = String(cookieStr || '').split(';').map((s) => s.trim()).filter(Boolean);
+    for (const p of pairs) {
+      const i = p.indexOf('=');
+      if (i <= 0) continue;
+      const name = p.slice(0, i).trim();
+      const value = p.slice(i + 1).trim();
+      if (!name || !value) continue;
+      await ses.cookies.set({ url: GUANGYA_URL, name, value, path: '/' });
+    }
+  } catch (e) {}
+}
+
+/**
+ * 光鸭签到注入脚本：在站点页面上下文执行
+ * - 今日已签：用户页的签到按钮会换成 a.checkin-details-link（今日已签到），且它在隐藏的用户菜单里，
+ *   document.body.innerText 取不到，只能按元素查 → 直接算今日已签
+ * - 存在 .initiate-checkin 按钮 → 点击它（走主题自己的 ajax），钩住 XHR 捕获响应判定
+ */
+const GUANGYA_SIGN_JS = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const isSignedDom = () => !!document.querySelector('.checkin-details-link') || Array.from(document.querySelectorAll('a,button,div,span')).some((el) => (el.innerText || '').trim() === '今日已签到');
+  const btn = document.querySelector('.initiate-checkin');
+  if (!btn) {
+    if (isSignedDom()) return { ok: true, alreadySigned: true, message: '今日已签到' };
+    return { ok: false, message: '页面上没找到签到按钮（可能未登录或站点改版），请点「一键登录」后重试' };
+  }
+  window.__gyLog = [];
+  if (!window.__gyHooked) {
+    window.__gyHooked = true;
+    const _origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function () {
+      try {
+        this.addEventListener('load', function () {
+          try {
+            if (String(this.responseURL || '').indexOf('admin-ajax.php') >= 0) {
+              window.__gyLog.push({ status: this.status, text: String(this.responseText || '').slice(0, 2000) });
+            }
+          } catch (e) {}
+        });
+      } catch (e) {}
+      return _origSend.apply(this, arguments);
+    };
+  }
+  btn.click();
+  for (let i = 0; i < 30; i++) {
+    await sleep(400);
+    if (window.__gyLog.length) break;
+  }
+  const logs = window.__gyLog.slice();
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const L = logs[i];
+    let j = null;
+    try { j = JSON.parse(L.text); } catch (e) {}
+    if (!j) continue;
+    const msg = String(j.msg || '');
+    if (j.error) {
+      const already = /已签到|已签过/.test(msg);
+      return { ok: already, alreadySigned: already, message: msg || '签到失败' };
+    }
+    return { ok: true, alreadySigned: /已签到|已签过/.test(msg) && !/成功/.test(msg), message: msg || '签到成功' };
+  }
+  if (!document.querySelector('.initiate-checkin') || isSignedDom()) return { ok: true, message: '签到成功' };
+  return { ok: false, message: '签到请求超时，请稍后重试' };
+})()`;
+
+/** 光鸭签到核心：隐藏窗口加载首页（过 WAF）→ 注入脚本点击签到 */
+async function _gyDoSign() {
+  const win = new BrowserWindow({
+    show: false,
+    width: 1366,
+    height: 900,
+    webPreferences: { session: getSignSession(), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
+  });
+  try {
+    try { await win.loadURL(GUANGYA_URL); } catch (e) {}
+    // 等宝塔 WAF 的浏览器校验跑完、站点真实页面 & jQuery 就绪
+    let ready = false;
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const st = await win.webContents.executeJavaScript("({title: document.title || '', len: (document.body ? document.body.innerText.length : 0), jq: !!window.jQuery})");
+        if (st && /光鸭|臻影社/.test(st.title) && st.len > 200 && st.jq) { ready = true; break; }
+      } catch (e) {}
+    }
+    if (!ready) return { ok: false, message: '光鸭页面加载超时（可能被站点防火墙拦截），请点「一键登录」打开页面后重试' };
+    await new Promise((r) => setTimeout(r, 800));
+    return await win.webContents.executeJavaScript(GUANGYA_SIGN_JS);
+  } catch (err) {
+    return { ok: false, message: err.message };
+  } finally {
+    try { if (!win.isDestroyed()) win.destroy(); } catch (e) {}
+  }
+}
+
+ipcMain.handle('sign:guangya-sign', async (event, { cookie } = {}) => {
+  try {
+    if (cookie) await _gyInjectCookie(cookie);
+    const st = await _gyExportCookies();
+    if (!st.loggedIn) return { ok: false, message: '光鸭登录态无效，请点任务卡「一键登录」登录一次' };
+    const result = await _gyDoSign();
+    if (result && result.ok) {
+      try {
+        const latest = await _gyExportCookies();
+        if (latest.cookie) result.cookie = latest.cookie;
+      } catch (e) {}
+    }
+    return result || { ok: false, message: '签到脚本无返回' };
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
+});
+
+/**
+ * 抓取所有 guangya.net 域名的 Cookie，并返回是否已带 WordPress 登录态 cookie
+ */
+ipcMain.handle('sign:fetch-cookie-guangya', async () => {
+  try {
+    const st = await _gyExportCookies();
+    return { success: true, loggedIn: st.loggedIn, cookie: st.cookie, count: st.count };
+  } catch (err) {
+    return { success: false, loggedIn: false, message: err.message };
+  }
+});
+
+// 光鸭社（Xiuno BBS + kehua 主题）每日签到
+// 原理：签到接口是主题路由 kehua_sign.htm（表单 POST + X-Requested-With: XMLHttpRequest）：
+//   ① POST { ajax:1, act:'state', year, month, client_ymd } → 返回 today_signed（今日是否已签）
+//   ② POST { ajax:1, act:'sign' } → code=0 即签到成功
+//   登录态靠签到 session（persist:signin）+ 任务里保存的 guangyashe.com Cookie，签到时同步 Cookie 回任务。
+//   （站点无浏览器校验，纯 HTTP 即可，不需要隐藏窗口）
+const GUANGYASHE_URL = 'https://guangyashe.com/';
+const GUANGYASHE_API = 'https://guangyashe.com/kehua_sign.htm';
+const GUANGYASHE_LOGIN_URL = 'https://guangyashe.com/user-login.htm';
+
+/** 导出 guangyashe.com 域 Cookie，并判断是否带登录 token */
+async function _gysExportCookies() {
+  const all = await getSignSession().cookies.get({});
+  const matched = all.filter((c) => {
+    const d = String(c.domain).replace(/^\./, '');
+    return d === 'guangyashe.com' || d.endsWith('.guangyashe.com');
+  });
+  return {
+    cookie: matched.map((c) => c.name + '=' + c.value).join('; '),
+    count: matched.length,
+    loggedIn: matched.some((c) => c.name === 'bbs_token' && c.value)
+  };
+}
+
+/** 把任务里保存的 Cookie 文本回填到签到 session */
+async function _gysInjectCookie(cookieStr) {
+  try {
+    const ses = getSignSession();
+    const pairs = String(cookieStr || '').split(';').map((s) => s.trim()).filter(Boolean);
+    for (const p of pairs) {
+      const i = p.indexOf('=');
+      if (i <= 0) continue;
+      const name = p.slice(0, i).trim();
+      const value = p.slice(i + 1).trim();
+      if (!name || !value) continue;
+      await ses.cookies.set({ url: GUANGYASHE_URL, name, value, path: '/' });
+    }
+  } catch (e) {}
+}
+
+/**
+ * 调 kehua_sign.htm 接口（表单 POST），返回解析后的 JSON；失败返回 { __error }
+ */
+async function _gysApiPost(cookie, params) {
+  const body = Object.keys(params).map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(params[k])).join('&');
+  const res = await signHttpRequest({
+    url: GUANGYASHE_API,
+    method: 'POST',
+    headers: {
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'accept': 'application/json, text/javascript, */*; q=0.01',
+      'accept-language': 'zh-CN,zh;q=0.9',
+      'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'x-requested-with': 'XMLHttpRequest',
+      'referer': GUANGYASHE_URL,
+      'origin': 'https://guangyashe.com',
+      'cookie': cookie || ''
+    },
+    body
+  });
+  if (!res || res.error) return { __error: (res && res.error) || '网络错误' };
+  try {
+    return JSON.parse(res.body);
+  } catch (e) {
+    return { __error: '接口返回非 JSON（HTTP ' + res.statusCode + '）' };
+  }
+}
+
+ipcMain.handle('sign:guangyashe-sign', async (event, { cookie } = {}) => {
+  try {
+    if (cookie) await _gysInjectCookie(cookie);
+    const st = await _gysExportCookies();
+    if (!st.loggedIn) return { ok: false, message: '光鸭社登录态无效，请点任务卡「一键登录」登录一次' };
+    const cookieHeader = st.cookie || cookie || '';
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = now.getMonth() + 1;
+    const ymd = String(year) + String(month).padStart(2, '0') + String(now.getDate()).padStart(2, '0');
+    // ① 查今日签到状态
+    const stateRes = await _gysApiPost(cookieHeader, { ajax: '1', act: 'state', year: String(year), month: String(month), client_ymd: ymd });
+    if (stateRes.__error) return { ok: false, message: stateRes.__error };
+    if (String(stateRes.code) !== '0') {
+      return { ok: false, message: String(stateRes.message || stateRes.msg || '查询签到状态失败') };
+    }
+    // state 可能是嵌套 JSON 字符串 / 对象 / 扁平结构
+    let s = stateRes;
+    if (typeof stateRes.state === 'string') { try { s = JSON.parse(stateRes.state); } catch (e) {} }
+    else if (stateRes.state && typeof stateRes.state === 'object') s = stateRes.state;
+    if (s && String(s.logged) === '0') return { ok: false, message: '光鸭社登录态无效，请点任务卡「一键登录」登录一次' };
+    const ts = s && s.today_signed;
+    if (ts === 1 || ts === '1' || ts === true) {
+      return { ok: true, alreadySigned: true, message: '今日已签到' + (s.credits != null ? '（积分 ' + s.credits + '）' : '') };
+    }
+    // ② 执行签到
+    const signRes = await _gysApiPost(cookieHeader, { ajax: '1', act: 'sign' });
+    if (signRes.__error) return { ok: false, message: signRes.__error };
+    const code = parseInt(signRes.code, 10);
+    const msg = String(signRes.message || signRes.msg || '');
+    if (code === 0) {
+      const already = /已签到|已签过/.test(msg) && !/成功/.test(msg);
+      const result = { ok: true, alreadySigned: already, message: msg || '签到成功' };
+      try {
+        const latest = await _gysExportCookies();
+        if (latest.cookie) result.cookie = latest.cookie;
+      } catch (e) {}
+      return result;
+    }
+    // 已签到（code=-1, message=今日已签到）按成功处理，避免状态查询与签到之间的竞态误报失败
+    if (/今日已签到|已签过/.test(msg)) return { ok: true, alreadySigned: true, message: msg };
+    return { ok: false, message: msg || ('签到失败（code=' + signRes.code + '）') };
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
+});
+
+/**
+ * 抓取所有 guangyashe.com 域名的 Cookie，并返回是否已带登录 token
+ */
+ipcMain.handle('sign:fetch-cookie-guangyashe', async () => {
+  try {
+    const st = await _gysExportCookies();
+    return { success: true, loggedIn: st.loggedIn, cookie: st.cookie, count: st.count };
+  } catch (err) {
+    return { success: false, loggedIn: false, message: err.message };
+  }
+});
+
 // 桌面程序签到（PowerShell 自动化）
 
 /**
@@ -3715,6 +4021,11 @@ ipcMain.handle('sign:resolve-exe', async (event, { procName, exePath }) => {
 function autoDetectHyperdownSignTask() {
   try {
     const tasks = readData('sign-tasks.json');
+    // 用户删除过该自动预置任务 → 永不再自动补回
+    const removed = readData('sign-removed.json');
+    if (Array.isArray(removed) && removed.includes('sign-hyperdown-auto')) {
+      return;
+    }
     // 已有 Hyperdown UIA 任务则跳过
     if (Array.isArray(tasks) && tasks.some(t => t.taskType === 'uia' && t.name && t.name.indexOf('Hyperdown') >= 0)) {
       return;
@@ -3762,7 +4073,16 @@ function autoDetectHyperdownSignTask() {
 function autoDetectWorkBuddySignTask() {
   try {
     const tasks = readData('sign-tasks.json');
-    if (Array.isArray(tasks) && tasks.some(t => t.taskType === 'uia' && t.name && t.name.toLowerCase().indexOf('workbuddy') >= 0)) {
+    // 用户删除过该自动预置任务 → 永不再自动补回
+    const removed = readData('sign-removed.json');
+    if (Array.isArray(removed) && removed.includes('sign-workbuddy-auto')) {
+      return;
+    }
+    // 已有 WorkBuddy 任务（uia 或 workbuddy 类型）则跳过，避免重复添加
+    if (Array.isArray(tasks) && tasks.some(t =>
+      (t && t.taskType === 'workbuddy') ||
+      (t && t.taskType === 'uia' && t.name && t.name.toLowerCase().indexOf('workbuddy') >= 0)
+    )) {
       return;
     }
 
