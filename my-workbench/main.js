@@ -2759,15 +2759,21 @@ async function _gyDoSign() {
   try {
     try { await win.loadURL(GUANGYA_URL); } catch (e) {}
     // 等宝塔 WAF 的浏览器校验跑完、站点真实页面 & jQuery 就绪
+    // 若页面直接是 403 拒绝页（IP 被站点防火墙拉黑），不等 30 秒，立刻返回 blocked 交给上层重试
     let ready = false;
+    let blocked = false;
     for (let i = 0; i < 30; i++) {
       await new Promise((r) => setTimeout(r, 1000));
       try {
-        const st = await win.webContents.executeJavaScript("({title: document.title || '', len: (document.body ? document.body.innerText.length : 0), jq: !!window.jQuery})");
+        const st = await win.webContents.executeJavaScript("({title: document.title || '', len: (document.body ? document.body.innerText.length : 0), text: (document.body ? document.body.innerText.slice(0, 300) : ''), jq: !!window.jQuery})");
+        const titleBlocked = /403|forbidden|access denied|拦截/i.test(st.title || '');
+        const bodyBlocked = st.len > 0 && st.len < 400 && /403|forbidden|access denied|拦截/i.test(st.text || '');
+        if (titleBlocked || bodyBlocked) { blocked = true; break; }
         if (st && /光鸭|臻影社/.test(st.title) && st.len > 200 && st.jq) { ready = true; break; }
       } catch (e) {}
     }
-    if (!ready) return { ok: false, message: '光鸭页面加载超时（可能被站点防火墙拦截），请点「一键登录」打开页面后重试' };
+    if (blocked) return { ok: false, blocked: true, message: '当前网络被光鸭站点拦截（403），请换网络或稍后再试' };
+    if (!ready) return { ok: false, message: '光鸭页面加载超时，请稍后再试' };
     await new Promise((r) => setTimeout(r, 800));
     return await win.webContents.executeJavaScript(GUANGYA_SIGN_JS);
   } catch (err) {
@@ -2782,7 +2788,12 @@ ipcMain.handle('sign:guangya-sign', async (event, { cookie } = {}) => {
     if (cookie) await _gyInjectCookie(cookie);
     const st = await _gyExportCookies();
     if (!st.loggedIn) return { ok: false, message: '光鸭登录态无效，请点任务卡「一键登录」登录一次' };
-    const result = await _gyDoSign();
+    let result = await _gyDoSign();
+    // 被站点防火墙拦截（403）时自动重试 2 次（间隔 3s、6s），瞬时拦截可自愈
+    for (let attempt = 1; attempt <= 2 && result && result.blocked; attempt++) {
+      await new Promise((r) => setTimeout(r, attempt * 3000));
+      result = await _gyDoSign();
+    }
     if (result && result.ok) {
       try {
         const latest = await _gyExportCookies();
