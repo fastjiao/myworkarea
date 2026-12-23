@@ -1537,16 +1537,31 @@ ipcMain.handle('sign:execute-http', async (event, params) => {
   }
 });
 
+// WorkBuddy 进程名候选：5.x 新版主进程改名为 WorkBuddy-app.exe，旧版仍为 WorkBuddy.exe
+// （任务里 procName 仍是 "WorkBuddy"，具体进程名由这里兼容解析）
+const WB_PROC_CANDIDATES = ['WorkBuddy-app', 'WorkBuddy'];
+function _wbProcNames(procName) {
+  // 已知默认名（WorkBuddy）时优先扫新版 WorkBuddy-app；用户自定义了别的进程名则优先按用户填的
+  const list = [];
+  const isDefault = !procName || WB_PROC_CANDIDATES.some((n) => n.toLowerCase() === String(procName).toLowerCase());
+  if (!isDefault) list.push(procName);
+  for (const n of WB_PROC_CANDIDATES) {
+    if (!list.some((x) => x.toLowerCase() === n.toLowerCase())) list.push(n);
+  }
+  return list;
+}
+
 /**
  * 从 WorkBuddy 进程内存提取 accessToken（JWT）
- * @param {string} procName 进程名
+ * 兼容新旧进程名：依次扫描 WorkBuddy-app / WorkBuddy，优先取到就返回
+ * @param {string} procName 进程名（逻辑名，默认 WorkBuddy）
  * @returns {Promise<string|null>}
  */
 async function _wbExtractToken(procName) {
   const { execFile } = require('child_process');
   const scannerPath = path.join(__dirname, 'data', 'tools', 'MemoryScan.exe');
-  return new Promise((resolve) => {
-    execFile(scannerPath, [procName], {
+  const run = (name) => new Promise((resolve) => {
+    execFile(scannerPath, [name], {
       windowsHide: true,
       timeout: 120000,
       maxBuffer: 10 * 1024 * 1024
@@ -1556,6 +1571,11 @@ async function _wbExtractToken(procName) {
       resolve(t.startsWith('eyJ') ? t : null);
     });
   });
+  for (const name of _wbProcNames(procName)) {
+    const token = await run(name);
+    if (token) return token;
+  }
+  return null;
 }
 
 // WorkBuddy token 缓存层（P0-1）
@@ -1625,8 +1645,11 @@ function _wbInvalidateToken() {
  */
 async function _wbEnsureRunning(procName, exePath) {
   const name = procName || 'WorkBuddy';
-  const exeName = name + '.exe';
-  if (await isProcessRunning(exeName)) return { success: true, alreadyRunning: true };
+  const names = _wbProcNames(name);
+  // 已运行（新版 WorkBuddy-app.exe 或旧版 WorkBuddy.exe 任一）即不再启动，避免重复拉起导致窗口弹出
+  for (const n of names) {
+    if (await isProcessRunning(n + '.exe')) return { success: true, alreadyRunning: true };
+  }
   // 定位 exePath：优先传入路径 → resolveExePath 自动定位 → 候选路径兜底
   let target = (exePath && fs.existsSync(exePath)) ? exePath : resolveExePath(name, '');
   if (!target) {
@@ -1636,18 +1659,34 @@ async function _wbEnsureRunning(procName, exePath) {
       'C:\\Program Files (x86)\\WorkBuddy\\WorkBuddy.exe',
       'D:\\Program Files\\WorkBuddy\\WorkBuddy.exe'
     ];
+    // 新版按 versions\<版本>\WorkBuddy-app.exe 存放：取版本号最大的一个
+    try {
+      const verRoot = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy', 'versions');
+      if (fs.existsSync(verRoot)) {
+        const vers = fs.readdirSync(verRoot)
+          .filter((d) => /^\d+(\.\d+)*$/.test(d))
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        for (const v of vers) {
+          const appExe = path.join(verRoot, v, 'WorkBuddy-app.exe');
+          if (fs.existsSync(appExe)) { candidates.unshift(appExe); break; }
+        }
+      }
+    } catch (e) {}
     for (const p of candidates) { if (p && fs.existsSync(p)) { target = p; break; } }
   }
   if (!target) return { success: false, message: '未找到 WorkBuddy 安装路径' };
   // 最小化启动（不弹窗打扰，签到全程后台完成）
   const launchRes = await launchExe(target, [], { minimized: true });
   if (!launchRes.success) return { success: false, message: '启动失败：' + launchRes.message };
-  // 等待进程出现（最多 20s）
-  for (let i = 0; i < 20; i++) {
+  // 等待进程出现（最多 20s，兼容新旧进程名）
+  let running = false;
+  for (let i = 0; i < 20 && !running; i++) {
     await new Promise(r => setTimeout(r, 1000));
-    if (await isProcessRunning(exeName)) break;
+    for (const n of names) {
+      if (await isProcessRunning(n + '.exe')) { running = true; break; }
+    }
   }
-  if (!(await isProcessRunning(exeName))) return { success: false, message: '启动超时，进程未出现' };
+  if (!running) return { success: false, message: '启动超时，进程未出现' };
   // 等待 Electron 加载完成、accessToken 写入内存
   await new Promise(r => setTimeout(r, 8000));
   return { success: true, launched: true };
@@ -2690,6 +2729,8 @@ async function _gyInjectCookie(cookieStr) {
       const name = p.slice(0, i).trim();
       const value = p.slice(i + 1).trim();
       if (!name || !value) continue;
+      // 宝塔 WAF 的 btwaf-* 由页面自己签发，旧值回填反而可能被 WAF 拒绝，跳过
+      if (/^btwaf-/i.test(name)) continue;
       await ses.cookies.set({ url: GUANGYA_URL, name, value, path: '/' });
     }
   } catch (e) {}
@@ -2758,18 +2799,28 @@ async function _gyDoSign() {
   });
   try {
     try { await win.loadURL(GUANGYA_URL); } catch (e) {}
-    // 等宝塔 WAF 的浏览器校验跑完、站点真实页面 & jQuery 就绪
-    // 若页面直接是 403 拒绝页（IP 被站点防火墙拉黑），不等 30 秒，立刻返回 blocked 交给上层重试
+    // 等宝塔 WAF 的浏览器人机验证跑完（实测 403 挑战页约 11~15 秒后自动跳回 200）、站点真实页面 & jQuery 就绪
+    // 注意：WAF 的 403 人机验证页不能当成"被封禁"直接中止，必须继续等页面 JS 自己过验证
     let ready = false;
     let blocked = false;
-    for (let i = 0; i < 30; i++) {
+    let blockedTicks = 0;
+    for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, 1000));
       try {
         const st = await win.webContents.executeJavaScript("({title: document.title || '', len: (document.body ? document.body.innerText.length : 0), text: (document.body ? document.body.innerText.slice(0, 300) : ''), jq: !!window.jQuery})");
-        const titleBlocked = /403|forbidden|access denied|拦截/i.test(st.title || '');
-        const bodyBlocked = st.len > 0 && st.len < 400 && /403|forbidden|access denied|拦截/i.test(st.text || '');
-        if (titleBlocked || bodyBlocked) { blocked = true; break; }
-        if (st && /光鸭|臻影社/.test(st.title) && st.len > 200 && st.jq) { ready = true; break; }
+        const title = st.title || '';
+        const text = st.text || '';
+        // 宝塔 WAF 人机验证页（标题「人机验证」/ 正文「宝塔防火墙正在检查您的访问…」）：继续等待验证通过
+        if (/宝塔|人机验证|人机识别/i.test(title + ' ' + text)) { blockedTicks = 0; continue; }
+        const titleBlocked = /403|forbidden|access denied|拦截/i.test(title);
+        const bodyBlocked = st.len > 0 && st.len < 400 && /403|forbidden|access denied|拦截/i.test(text);
+        if (titleBlocked || bodyBlocked) {
+          // 裸 403 拒绝页持续 8 秒才认定被站点拒绝（WAF 偶发瞬时 403 会自己恢复）
+          if (++blockedTicks >= 8) { blocked = true; break; }
+          continue;
+        }
+        blockedTicks = 0;
+        if (/光鸭|臻影社/.test(title) && st.len > 200 && st.jq) { ready = true; break; }
       } catch (e) {}
     }
     if (blocked) return { ok: false, blocked: true, message: '当前网络被光鸭站点拦截（403），请换网络或稍后再试' };
@@ -2789,9 +2840,20 @@ ipcMain.handle('sign:guangya-sign', async (event, { cookie } = {}) => {
     const st = await _gyExportCookies();
     if (!st.loggedIn) return { ok: false, message: '光鸭登录态无效，请点任务卡「一键登录」登录一次' };
     let result = await _gyDoSign();
-    // 被站点防火墙拦截（403）时自动重试 2 次（间隔 3s、6s），瞬时拦截可自愈
+    // 确实被站点拒绝（裸 403 持续 8 秒）才重试 2 次，间隔放宽到 10s/20s 避免连续请求触发 WAF 更严拦截
+    // 重试前清掉旧的 btwaf-* Cookie，让 WAF 重新下发人机验证
     for (let attempt = 1; attempt <= 2 && result && result.blocked; attempt++) {
-      await new Promise((r) => setTimeout(r, attempt * 3000));
+      await new Promise((r) => setTimeout(r, attempt * 10000));
+      try {
+        const ses = getSignSession();
+        const all = await ses.cookies.get({});
+        for (const c of all) {
+          const d = String(c.domain || '').replace(/^\./, '');
+          if ((d === 'guangya.net' || d.endsWith('.guangya.net')) && /^btwaf-/i.test(String(c.name || ''))) {
+            try { await ses.cookies.remove({ url: GUANGYA_URL, name: c.name }); } catch (e) {}
+          }
+        }
+      } catch (e) {}
       result = await _gyDoSign();
     }
     if (result && result.ok) {
